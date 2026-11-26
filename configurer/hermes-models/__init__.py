@@ -5,16 +5,23 @@ reconciles its managed profile before model resolution. Restart the Hermes
 process to guarantee removal of a selected model; native in-process pickers may
 cache or reinsert that selection even after /model --refresh.
 """
+import hashlib
 import json
 import logging
-import os
+import ssl
 import sys
+import threading
+import time
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 from providers import register_provider
 from providers.base import ProviderProfile
 
 log = logging.getLogger(__name__)
 ERROR = 'AI Zamin model catalog unavailable; check connectivity/key and restart Hermes.'
+_catalog_lock = threading.Lock()
+_recent = None
 
 class AIZaminProfile(ProviderProfile):
     def create_client(self, **client_kwargs):
@@ -22,25 +29,55 @@ class AIZaminProfile(ProviderProfile):
             raise RuntimeError(ERROR)
         return None
 
-    def fetch_models(self, *, api_key=None, base_url=None, timeout=8.0):
+    def fetch_models(self, *, api_key=None, base_url=None, timeout=None) -> list[str]:
+        result = self._catalog(api_key, timeout)
+        return list(result or ())
+
+    def _catalog(self, api_key=None, timeout=None):
         from hermes_cli.urllib_security import open_credentialed_url
         from hermes_cli.config import get_env_value
         # Discovery can precede dotenv hydration. Use Hermes' profile-aware
         # resolver, which also reads the installed profile's .env on cold start.
         key = api_key or get_env_value('HERMES_CUSTOM_AIZAMIN_API_KEY') or ''
+        if not key:
+            log.error('%s (credential missing)', ERROR)
+            return None
         try:
-            req = Request(self.models_url, headers={'Authorization': 'Bearer '+key, 'Accept':'application/json', 'User-Agent':'AI-Zamin-Configurer/1.0'})
-            with open_credentialed_url(req, timeout=timeout) as response:
-                payload = json.load(response)
-            if not isinstance(payload, dict) or not isinstance(payload.get('data'),list):
-                raise ValueError('invalid catalog')
-            models = sorted({row['id'] for row in payload['data'] if isinstance(row,dict) and isinstance(row.get('id'),str) and row['id']})
-            self.fallback_models = ()
+            timeout = max(1, min(180, float(settings.get('timeout_seconds', 60) if timeout is None else timeout)))
+        except (ValueError, TypeError):
+            timeout = 60
+        identity = (self.models_url, hashlib.sha256(key.encode()).digest())
+        global _recent
+        with _catalog_lock:
+            if _recent and _recent[0] == identity and time.monotonic() < _recent[1]:
+                return _recent[2]
+            models = None  # Distinguish failure from a verified empty catalog.
+            for attempt in (1, 2):
+                try:
+                    req = Request(self.models_url, headers={'Authorization': 'Bearer '+key, 'Accept':'application/json', 'User-Agent':'AI-Zamin-Configurer/1.0'})
+                    with open_credentialed_url(req, timeout=timeout) as response:
+                        payload = json.load(response)
+                    if not isinstance(payload, dict) or not isinstance(payload.get('data'),list):
+                        raise ValueError('invalid catalog')
+                    models = tuple(sorted({row['id'] for row in payload['data'] if isinstance(row,dict) and isinstance(row.get('id'),str) and row['id']}))
+                    break
+                except Exception as exc:
+                    cause = exc.reason if isinstance(exc, URLError) else exc
+                    if isinstance(exc, HTTPError):
+                        transient = exc.code in (408, 502, 503, 504)
+                        reason = 'HTTP %s' % exc.code
+                        exc.close()
+                    else:
+                        transient = isinstance(cause, (OSError, IncompleteRead)) and not isinstance(cause, ssl.SSLCertVerificationError)
+                        reason = type(cause).__name__
+                    if not transient or attempt == 2:
+                        log.error('%s (%s; attempt %d, timeout %gs)', ERROR, reason, attempt, timeout)
+                        break
+                    time.sleep(1)
+            # Coalesce startup, picker and client lookups. Never serve old
+            # models on failure or carry a result across keys or profiles.
+            _recent = (identity, time.monotonic() + (30 if models is not None else 5), models)
             return models
-        except Exception:
-            log.error(ERROR)
-            self.fallback_models = ()
-            return []
 
 from hermes_cli.config import read_user_config_raw, save_config
 config = read_user_config_raw()
@@ -52,11 +89,14 @@ profile = AIZaminProfile(name='aizamin', display_name='AI Zamin',
 register_provider(profile)
 # No network for installer/config commands before activation.
 if settings.get('url') and config.get('model',{}).get('provider') == 'aizamin' and not any(arg in {'config','plugins','profile','--version','--help'} for arg in sys.argv[1:]):
-    models = profile.fetch_models()
-    selected = config['model'].get('default')
-    config['model']['default'] = selected if selected in models else (models[0] if models else 'aizamin-catalog-unavailable')
-    config.setdefault('providers',{}).pop('aizamin',None)
-    save_config(config)
+    models = profile._catalog()
+    if models is not None:
+        selected = config['model'].get('default')
+        default = selected if selected in models else ('gpt-6.1-sol' if 'gpt-6.1-sol' in models else models[0] if models else 'aizamin-catalog-unavailable')
+        if selected != default or 'aizamin' in config.get('providers', {}):
+            config['model']['default'] = default
+            config.setdefault('providers',{}).pop('aizamin',None)
+            save_config(config)
     # Native Hermes caches can otherwise resurrect delisted IDs for days.
     from hermes_constants import get_hermes_home
     cache_path=get_hermes_home()/'provider_models_cache.json'
